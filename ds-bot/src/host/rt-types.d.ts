@@ -192,6 +192,8 @@ export interface HostRuntime {
   botMemoryEmpty: any
   /** @owner src/host/memory.js */
   botMemoryEntryCount: any
+  /** @owner src/host/memory.js */
+  botMemoryRollbackPending: any
   /** @owner src/host/store.js */
   botOf: any
   /** @owner src/host/roster.js */

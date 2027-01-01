@@ -2441,6 +2441,11 @@ export function install(rt) {
     }
     deleting.add(id)
     try {
+      // An interrupted rollback may still restore this Bot's memory: never delete the
+      // Bot and leave the memory behind as if there were nothing to archive.
+      if (await rt.botMemoryRollbackPending?.(id) === true) {
+        throw Object.assign(new Error('This Bot\'s memory is waiting for an interrupted rollback. Try again shortly.'), { code: 'bot/busy' })
+      }
       sentKickoffs.delete(id)
       clearPresetWarnings(id)
       for (const entry of [...botDeleteHooks]) await entry.hook(id)

@@ -138,6 +138,8 @@ export function install(rt) {
       memoryReviews: () => 0,
       learningMemoryLines: async () => [],
       botMemoryEntryCount: async () => 0,
+      botMemoryEmpty: async () => true,
+      botMemoryRollbackPending: async () => false,
     })
     return
   }
@@ -167,15 +169,18 @@ export function install(rt) {
   // pending archive rows wait for a later recovery instead of being journaled.
   let rollbackIntentsBlocked = false
   // Set when an intent file or the intent folder could not be read at all, so the
-  // Bot memory its rollback targets is unknown: every Bot memory write waits.
+  // Bot memory its rollback targets is unknown; the pending queue rows name the Bot
+  // scopes that wait. With no readable row naming one, every Bot memory write waits.
   let rollbackTargetsUnknown = false
-  const rollbackPendingFor = (dir) => {
-    if (rollbackTargetsUnknown) return true
+  let unknownRollbackBotIds = new Set()
+  const rollbackPendingFor = (dir, botId) => {
     const target = resolve(dir)
     for (const pending of unresolvedRollbackDirs.values()) {
       if (resolve(pending) === target) return true
     }
-    return false
+    if (!rollbackTargetsUnknown) return false
+    if (unknownRollbackBotIds.size === 0) return true
+    return typeof botId === 'string' && unknownRollbackBotIds.has(botId)
   }
   const mergeArchiveRows = (...lists) => {
     const rows = []
@@ -392,6 +397,7 @@ export function install(rt) {
   const recoverArchiveRollbacks = async (lease) => {
     rollbackIntentsBlocked = false
     rollbackTargetsUnknown = false
+    unknownRollbackBotIds = new Set()
     let names
     try {
       names = await readdir(archiveRollbacksDir)
@@ -402,8 +408,10 @@ export function install(rt) {
       rt.warn('ds-bot: archive rollback intents could not be read: %s', error)
       return
     }
-    const dropIntentFile = async (path) => {
+    const dropIntentFile = async (path, lease) => {
       try {
+        // The read/stat before a drop can await and lose the lease: fence the unlink.
+        assertWriteLease(lease, 'memory/recover')
         await unlink(path).catch(error => { if (error?.code !== 'ENOENT') throw error })
         return true
       } catch (error) {
@@ -434,7 +442,7 @@ export function install(rt) {
         intent = undefined
       }
       if (intent?.cancelled === true) {
-        if (await dropIntentFile(file) && typeof intent.id === 'string') {
+        if (await dropIntentFile(file, lease) && typeof intent.id === 'string') {
           unresolvedRollbackIntents.delete(intent.id)
           unresolvedRollbackDirs.delete(intent.id)
         }
@@ -442,7 +450,7 @@ export function install(rt) {
       }
       if (typeof intent?.id !== 'string' || typeof intent?.dir !== 'string'
         || (typeof intent.archive !== 'string' && typeof intent.archiveHash !== 'string')) {
-        if (await dropIntentFile(file) && typeof intent?.id === 'string') {
+        if (await dropIntentFile(file, lease) && typeof intent?.id === 'string') {
           unresolvedRollbackIntents.delete(intent.id)
           unresolvedRollbackDirs.delete(intent.id)
         }
@@ -452,7 +460,7 @@ export function install(rt) {
       try {
         dir = inside(root, intent.dir)
       } catch {
-        if (await dropIntentFile(file)) {
+        if (await dropIntentFile(file, lease)) {
           unresolvedRollbackIntents.delete(intent.id)
           unresolvedRollbackDirs.delete(intent.id)
         }
@@ -469,7 +477,7 @@ export function install(rt) {
           if (archive === undefined || !await existsStrictAsync(archive)) {
             // Neither the live directory nor its archive exists: the intent can never
             // restore anything, so drop it only after the file is really gone.
-            if (await dropIntentFile(file)) {
+            if (await dropIntentFile(file, lease)) {
               unresolvedRollbackIntents.delete(intent.id)
               unresolvedRollbackDirs.delete(intent.id)
             }
@@ -1755,6 +1763,7 @@ export function install(rt) {
     const lease = captureWriteLease('memory/recover')
     await recoverArchiveRollbacks(lease)
     let archiveRows
+    unknownRollbackBotIds = new Set()
     try {
       archiveRows = await readPendingArchiveRows()
     } catch (error) {
@@ -1763,6 +1772,17 @@ export function install(rt) {
       if (heldArchiveRows.length === 0) throw error
       rt.warn('ds-bot: pending archive rows file is unreadable; retrying the rows held in memory: %s', error)
       archiveRows = mergeArchiveRows(heldArchiveRows)
+    }
+    // An unreadable intent file does not name its Bot; the pending archive rows of its
+    // cutoff are the scopes that must wait for it, not every Bot in the team.
+    if (rollbackTargetsUnknown) {
+      for (const row of archiveRows) {
+        const scope = row?.scope
+        if (typeof scope === 'string' && scope.startsWith('bot:')) {
+          const botId = scope.slice(4)
+          if (botId !== '') unknownRollbackBotIds.add(botId)
+        }
+      }
     }
     archiveRows = archiveRows.filter(row => !(typeof row?.id === 'string' && unresolvedRollbackIntents.has(row.id)))
     // An intent or archive folder that could not be read leaves the queue untouched
@@ -1866,7 +1886,7 @@ export function install(rt) {
     const gone = [scope.kind === 'bot' ? scope.botId : undefined, botActor].some(id => id !== undefined && rt.botOf(id) === undefined)
     if (gone) throw Object.assign(new Error('That Bot has been deleted'), { code: GONE })
     if (scope.kind === 'group' && rt.roomOf(scope.roomId) === undefined) throw Object.assign(new Error('That group chat has been deleted'), { code: GONE })
-    if (scope.kind === 'bot' && rollbackPendingFor(dirOf(scope))) {
+    if (scope.kind === 'bot' && rollbackPendingFor(dirOf(scope), scope.botId)) {
       throw Object.assign(new Error('This Bot\'s memory is waiting for an interrupted rollback. Try again shortly.'), { code: REFUSED })
     }
     const denied = botActor === undefined ? undefined : writeDenied(scope, botActor)
@@ -2277,13 +2297,13 @@ export function install(rt) {
       // An interrupted rollback whose intent could not finish (or could not even be
       // read) owns this directory: moving it now would orphan the archived memory
       // that recovery is about to restore, so report the clear as not completed.
-      if (rollbackPendingFor(dir)) {
+      if (rollbackPendingFor(dir, botId)) {
         rt.warn('ds-bot: memory of %s not archived while an interrupted rollback is pending', bot?.name ?? botId)
         onCutoffLost?.(undefined, 'rollback')
         return
       }
       await unlink(join(root, 'summaries', `${safeId(botId)}.json`)).catch(() => {})
-      if (!await existsAsync(dir)) {
+      if (!await existsStrictAsync(dir)) {
         mainCache.delete(dir)
         recallCache.delete(dir)
         await pruneSnapshotsAsync()
@@ -2403,7 +2423,12 @@ export function install(rt) {
         }
       }
       return archivePath
-    }).catch(error => rt.warn('ds-bot: memory of %s not archived: %s', bot?.name ?? botId, error))
+    }).catch(error => {
+      rt.warn('ds-bot: memory of %s not archived: %s', bot?.name ?? botId, error)
+      // A recovery failure (for example a damaged pending queue file) must not turn a
+      // pending rollback into the "memory stays in place" reason.
+      if (rollbackPendingFor(dir, botId)) onCutoffLost?.(undefined, 'rollback')
+    })
   }
 
   // A deleted group chat's memory moves to the archive, whole. Called before the
@@ -5027,7 +5052,7 @@ export function install(rt) {
   async function botMemoryEntryCount(botId) {
     if (rt.botOf(botId) === undefined) return 0
     const day = today()
-    const entries = await searchEntriesAsync(ownScope(botId)).catch(() => [])
+    const entries = await searchEntriesAsync(ownScope(botId))
     return entries.filter(entry => !isExpired(entry, day)).length
   }
 
@@ -5037,9 +5062,21 @@ export function install(rt) {
     if (rt.botOf(botId) === undefined) return true
     // A memory rolled back by recovery (or one whose rollback intent cannot be read
     // yet) is still the Bot's memory on disk: it is not empty.
-    if (rollbackPendingFor(dirOf(ownScope(botId)))) return false
-    if (await existsAsync(dirOf(ownScope(botId)))) return false
-    return (await botMemoryEntryCount(botId).catch(() => 0)) === 0
+    if (rollbackPendingFor(dirOf(ownScope(botId)), botId)) return false
+    if (await existsStrictAsync(dirOf(ownScope(botId)))) return false
+    return (await botMemoryEntryCount(botId)) === 0
+  })
+
+  // Whether an interrupted rollback may still restore this Bot's memory. Callers that
+  // cannot express a partial result (deleteBot) check this before touching the Bot.
+  const botMemoryRollbackPending = (botId) => queued(async () => {
+    if (rt.botOf(botId) === undefined) return false
+    try {
+      await recoverPending()
+    } catch (error) {
+      rt.warn('ds-bot: memory of %s could not be recovered while checking a pending rollback: %s', botId, error)
+    }
+    return rollbackPendingFor(dirOf(ownScope(botId)), botId)
   })
 
   const { tidyViewAsync, undoTidy, tidyNow, tidyTick, forgetScope: forgetTidyScope } = installTidy(rt, { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, auxiliaryShot, languageNow, allEntries, entryProblem, USER, changedSince, changedSinceAsync, noteWindow, windowUsable, usableWindowFor, groupMemoryMask, readdGuarded: readdGuardedAsync, teamCoreLinesAsync })
@@ -5116,7 +5153,7 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
-    memoryEnabled: true, renewMemory, freshMemoryView, archiveBotMemory, archiveGroupMemory, memoryEndpoint, memoryReviews, learningMemoryLines, botMemoryEntryCount, botMemoryEmpty, forgetBotReview,
+    memoryEnabled: true, renewMemory, freshMemoryView, archiveBotMemory, archiveGroupMemory, memoryEndpoint, memoryReviews, learningMemoryLines, botMemoryEntryCount, botMemoryEmpty, botMemoryRollbackPending, forgetBotReview,
     memoryEdit: body => withMemoryProjection(body, () => memoryEdit(body)),
     memoryAdd: body => withMemoryProjection(body, () => memoryAdd(body)),
     hasGroupMemory: roomId => existsSync(dirOf(groupScope(roomId))) || existsSync(summaryPath(roomId)),

@@ -9,6 +9,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { baseTeam, dmEvents, openHost, readJson, seedArtifacts } from './clear-bot-history-helpers.js'
+import { segmentNoteFile } from '../src/host/store.js'
 
 function openClearingHost(t, options = {}) {
   return openHost(t, {
@@ -897,4 +898,118 @@ test('heldBack deletes the resolved views of a cleared part replayed after a cra
   await rt.heldBack()
   assert.deepEqual(rt.state.switching, {})
   assert.equal(existsSync(join(home, 'resolved-views', 'old-1.json')), false, 'the replayed clear deletes the old resolved views')
+})
+
+test('a transient side-chat read error does not let a scoped clear delete a fresh chat', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const team = baseTeam({ switching: { 'old-1': { botId: 'b1', archiveOnly: true, cleared: true, since: 1 } } })
+  team.bots.b1.sessionId = 'fresh-2'
+  team.bots.b1.segments = []
+  team.bots.b1.retiredChatSessions = ['old-1']
+  const h = openHost(t, {
+    team,
+    events: { 'old-1': dmEvents('o1', 100), 'fresh-2': dmEvents('f2', 200), 'dm-b2': dmEvents('b2', 300) },
+    beforeApply: (home) => {
+      mkdirSync(join(home, 'side'), { recursive: true })
+      const path = join(home, 'side', 'b1.json')
+      writeFileSync(path, JSON.stringify([
+        { id: 'old', botId: 'b1', sessionId: 'old-1', createdAt: 1, updatedAt: 2, entries: [{ id: 'e-old', question: 'CANARY_OLD_SIDE', answer: 'old answer', status: 'done', createdAt: 3 }] },
+        { id: 'fresh', botId: 'b1', sessionId: 'fresh-2', createdAt: 1, updatedAt: 4, entries: [{ id: 'e-fresh', question: 'CANARY_FRESH_SIDE', answer: 'fresh answer', status: 'done', createdAt: 5 }] },
+      ]))
+      chmodSync(path, 0o000)
+    },
+    keep: true,
+  })
+  const { rt, home } = h
+  const file = join(home, 'side', 'b1.json')
+  t.after(() => { try { chmodSync(file, 0o644) } catch {} })
+  await rt.load()
+  assert.deepEqual(rt.sideView(), {}, 'the unreadable file is not cached as an empty chat list')
+  assert.ok(h.warnings.some(line => line.includes('unreadable side chats')), h.warnings.join('\n'))
+  chmodSync(file, 0o644)
+  await rt.heldBack()
+  assert.deepEqual(rt.state.switching, {})
+  const disk = JSON.parse(readFileSync(file, 'utf8'))
+  assert.deepEqual(disk.map(chat => chat.id), ['fresh'], 'only the cleared chat is removed')
+  assert.equal(readFileSync(file, 'utf8').includes('CANARY_FRESH_SIDE'), true, 'the fresh chat keeps its saved answer')
+})
+
+test('a resolved-views delete failure reports cleanupPending and heldBack retries it', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const h = openClearingHost(t)
+  const { rt, home } = h
+  await rt.load()
+  await rt.setResolvedViews('dm-1', { '@7:view-1': { view: { title: 'CANARY_RESOLVED_VIEW' } } })
+  const viewsDir = join(home, 'resolved-views')
+  const dm1File = join(viewsDir, 'dm-1.json')
+  assert.equal(existsSync(dm1File), true)
+  chmodSync(viewsDir, 0o555)
+  t.after(() => { try { chmodSync(viewsDir, 0o755) } catch {} })
+  const reply = await rt.channelCall('clear-bot-history', { botId: 'b1' })
+  chmodSync(viewsDir, 0o755)
+  assert.equal(reply.ok, true, JSON.stringify(reply).slice(0, 300))
+  assert.equal(reply.value.cleanupPending, true, 'the failed resolved-view delete is reported')
+  assert.equal(existsSync(dm1File), true, 'the file is still on disk')
+  assert.ok(Object.keys(rt.state.switching).length > 0, 'the cleared record stays for retry')
+  await rt.heldBack()
+  assert.deepEqual(rt.state.switching, {}, 'heldBack finishes the retry')
+  assert.equal(existsSync(dm1File), false, 'the resolved views are deleted on retry')
+  const query = await rt.channelCall('resolved-views', { sessionId: 'dm-1', keys: ['@7:view-1'] })
+  assert.equal(query.ok, true, JSON.stringify(query).slice(0, 300))
+  assert.equal(query.value?.entries?.['@7:view-1'], undefined)
+})
+
+test('a heldBack replay keeps the cleared record when resolved views cannot be deleted', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const team = baseTeam({ switching: { 'old-1': { botId: 'b1', archiveOnly: true, cleared: true, since: 1 } } })
+  team.bots.b1.sessionId = 'fresh-2'
+  team.bots.b1.segments = []
+  team.bots.b1.retiredChatSessions = ['old-1']
+  const h = openHost(t, {
+    team,
+    events: { 'old-1': dmEvents('o1', 100), 'fresh-2': dmEvents('f2', 200), 'dm-b2': dmEvents('b2', 300) },
+    beforeApply: (home) => {
+      writeJson(join(home, 'resolved-views', 'old-1.json'), { '@7:view-1': { view: { title: 'CANARY_REPLAY_VIEW' } } })
+    },
+  })
+  const { rt, home } = h
+  const viewsDir = join(home, 'resolved-views')
+  const oldFile = join(viewsDir, 'old-1.json')
+  t.after(() => { try { chmodSync(viewsDir, 0o755) } catch {} })
+  await rt.load()
+  chmodSync(viewsDir, 0o555)
+  await rt.heldBack()
+  assert.ok(rt.state.switching['old-1'], 'the record stays pending when the resolved views were not deleted')
+  assert.equal(existsSync(oldFile), true)
+  chmodSync(viewsDir, 0o755)
+  await rt.heldBack()
+  assert.deepEqual(rt.state.switching, {})
+  assert.equal(existsSync(oldFile), false, 'the retried replay deletes the resolved views')
+})
+
+test('a rest-note delete failure reports cleanupPending and is retried by heldBack', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const team = baseTeam()
+  team.bots.b1.segments = [{ sessionId: 'dm-1', endedAt: 900, hasNote: true }]
+  for (const bot of Object.values(team.bots)) {
+    for (const segment of bot.segments ?? []) delete segment.note
+    for (const task of bot.tasks ?? []) for (const segment of task.inheritedSegments ?? []) delete segment.note
+  }
+  const h = openHost(t, {
+    team,
+    events: { 'dm-1': dmEvents('dm1', 100), 'dm-2': dmEvents('dm2', 200), 'dm-b2': dmEvents('b2', 300) },
+  })
+  const { rt, home } = h
+  await rt.load()
+  const notesDir = join(home, 'segment-notes')
+  mkdirSync(notesDir, { recursive: true })
+  const restFile = join(notesDir, segmentNoteFile('dm-1~rest'))
+  writeFileSync(restFile, 'seq 4\nCANARY_REST_NOTE old chat summary')
+  chmodSync(notesDir, 0o555)
+  t.after(() => { try { chmodSync(notesDir, 0o755) } catch {} })
+  const reply = await rt.channelCall('clear-bot-history', { botId: 'b1' })
+  chmodSync(notesDir, 0o755)
+  assert.equal(reply.ok, true, JSON.stringify(reply).slice(0, 300))
+  assert.equal(reply.value.cleanupPending, true, 'the failed rest-note delete is reported')
+  assert.equal(existsSync(restFile), true, 'the rest note stayed on disk')
+  assert.ok(Object.keys(rt.state.switching).length > 0, 'the cleared record stays for retry')
+  await rt.heldBack()
+  assert.deepEqual(rt.state.switching, {}, 'heldBack finishes the retry')
+  assert.equal(existsSync(restFile), false, 'the rest note is deleted on retry')
 })

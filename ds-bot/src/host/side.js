@@ -110,6 +110,8 @@ export function install(rt) {
 
   // Reads a Bot's saved chat list from disk without touching the cache or the
   // clearing guard; clearBotSideChats needs it even while it holds the Bot's clear.
+  // Returns undefined on a transient read error so callers never mistake an unreadable
+  // file for an empty chat list.
   async function readBotFile(botId) {
     let list = []
     if (sideDir !== undefined) {
@@ -117,7 +119,9 @@ export function install(rt) {
         const parsed = JSON.parse(await readFile(botFile(botId), 'utf8'))
         if (Array.isArray(parsed)) list = parsed.filter(chat => chat !== null && typeof chat === 'object' && !Array.isArray(chat))
       } catch (error) {
-        if (error?.code !== 'ENOENT') rt.warn('ds-bot: unreadable side chats %s: %s', botFile(botId), error?.code ?? error)
+        if (error?.code === 'ENOENT') return []
+        rt.warn('ds-bot: unreadable side chats %s: %s', botFile(botId), error?.code ?? error)
+        return undefined
       }
     }
     for (const chat of list) if (!Array.isArray(chat.entries)) chat.entries = []
@@ -153,6 +157,9 @@ export function install(rt) {
     if (pending !== undefined) return pending
     const job = (async () => {
       const list = await readBotFile(botId)
+      // A transient read error must not be cached as an empty list: the next read (or
+      // the clear's disk re-check) retries the file instead of trusting the empty cache.
+      if (list === undefined) return undefined
       if (writes()) {
         const touched = recoverStaleAnswering(list)
         chats.set(botId, list)
@@ -518,6 +525,7 @@ export function install(rt) {
         // The Bot's clear holds isClearingBot, which makes readBot() return an empty
         // list; read the saved file directly so the on-disk chats are still filtered.
         list = await readBotFile(botId)
+        if (list === undefined) return false
         // Match readBot's restart recovery before this list is cached and written.
         if (writes()) recoverStaleAnswering(list)
       } else {
@@ -526,7 +534,7 @@ export function install(rt) {
         list = await readBot(botId)
       }
     }
-    if (!Array.isArray(list)) return true
+    if (!Array.isArray(list)) return list === undefined ? false : true
     const isClearedChat = chat => typeof chat?.sessionId !== 'string' || chat.sessionId === '' || targets.has(chat.sessionId)
     const scanList = candidate => {
       const found = []
@@ -537,21 +545,42 @@ export function install(rt) {
     }
     const removedEntries = scanList(list)
     if (removedEntries.length === 0 && sideDir !== undefined && writes()) {
-      // The cached list can miss chats still on disk (a failed sideClose write or an
-      // earlier failed scoped clear): check the saved file when the cache has no chat
-      // to remove for these targets.
+      // The cached list can miss chats still on disk (a failed sideClose write, an
+      // earlier failed scoped clear, or a stale empty cache): check the saved file.
       const diskList = await readBotFile(botId)
+      if (diskList === undefined) {
+        // A transient read failure cannot prove which saved chats are targets; report
+        // the cleanup incomplete instead of deleting or caching anything.
+        return false
+      }
       const diskRemoved = diskList.filter(isClearedChat)
       if (diskRemoved.length > 0) {
         if (writes()) recoverStaleAnswering(diskList)
         // A concurrent sideNew/sideAsk may have added a fresh chat to the shared cached
         // list while the file was read: keep that live list instead of replacing it
-        // with the stale disk copy. The write below persists the live chats without
-        // the disk-only cleared chats.
+        // with the stale disk copy.
         const live = chats.get(botId)
         if (Array.isArray(live) && live !== list) {
           list = live
           removedEntries.push(...scanList(list))
+        } else if (!Array.isArray(live)) {
+          list = []
+        }
+        // Never lose a non-target chat that exists only on disk (for example after a
+        // transient read error left the cache empty): merge those into the live list.
+        const knownIds = new Set(list.map(chat => chat?.id).filter(id => typeof id === 'string' && id !== ''))
+        for (const chat of diskList) {
+          if (isClearedChat(chat)) continue
+          const id = chat?.id
+          if (typeof id === 'string' && id !== '') {
+            if (knownIds.has(id)) continue
+            knownIds.add(id)
+          } else if (list.includes(chat)) continue
+          list.push(chat)
+        }
+        chats.set(botId, list)
+        for (const entry of scanList(list)) {
+          if (!removedEntries.some(item => item.chat === entry.chat)) removedEntries.push(entry)
         }
         if (removedEntries.length === 0) {
           for (const chat of diskRemoved) removedEntries.push({ chat, index: -1 })

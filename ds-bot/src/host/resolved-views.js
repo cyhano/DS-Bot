@@ -669,8 +669,8 @@ export function install(rt) {
   function deleteResolvedViews(sessionIds) {
     const raw = Array.isArray(sessionIds) ? sessionIds : [sessionIds]
     const ids = [...new Set(raw.map(sessionIdOf).filter(Boolean))]
-    if (ids.length === 0) return Promise.resolve()
-    if (dir !== undefined && (!accepting || stopped || rt.readOnly?.() !== undefined)) return Promise.resolve()
+    if (ids.length === 0) return Promise.resolve(true)
+    if (dir !== undefined && (!accepting || stopped || rt.readOnly?.() !== undefined)) return Promise.resolve(false)
     const seqBySid = new Map()
     const legacyBySid = new Map()
     let notified = false
@@ -705,7 +705,7 @@ export function install(rt) {
         revSeq.delete(sid)
         clearLegacyIfMatched(sid, legacyBySid.get(sid))
       }
-      return Promise.resolve()
+      return Promise.resolve(true)
     }
     const lease = rt.teamWriteLease?.()
     return Promise.all(ids.map(sid => queueOp(sid, async () => {
@@ -713,10 +713,10 @@ export function install(rt) {
       const legacyRef = legacyBySid.get(sid)
       if (stopped || rt.readOnly?.() !== undefined) {
         rollbackUncommitted(sid, expectedSeq)
-        return
+        return false
       }
       // A newer setResolvedViews superseded this delete; do not unlink its file.
-      if ((opSeq.get(sid) ?? 0) !== expectedSeq) return
+      if ((opSeq.get(sid) ?? 0) !== expectedSeq) return false
       try {
         const result = await persistFile(sid, null, lease)
         if (result.saved) {
@@ -728,6 +728,7 @@ export function install(rt) {
           if (result.saved) revSeq.delete(sid)
           if (result.stamp !== null) diskStamps.set(sid, result.stamp)
         }
+        return result.saved === true
       } catch (error) {
         const isLeaseError = error?.code === 'ELOCKLOST' || error?.code === 'bot/read-only'
         if (isLeaseError) {
@@ -738,8 +739,9 @@ export function install(rt) {
           if ((opSeq.get(sid) ?? 0) === expectedSeq) failedDeletes.add(sid)
           warn?.('ds-bot: resolved views for %s could not be deleted: %s', sid, error?.code ?? error)
         }
+        return false
       }
-    }))).then(() => {})
+    }))).then(results => results.every(Boolean))
   }
 
   // Migrates legacy `state.resolvedViews` entries out of `state.json` into per-session

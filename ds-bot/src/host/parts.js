@@ -5352,8 +5352,17 @@ export function install(rt) {
             rt.forgetSessionChanges?.(sessionId)
             rt.forgetHeldSteps?.(sessionId)
             try { await rt.deleteSegmentNotes?.([sessionId]) } catch (error) { rt.warn('ds-bot: segment notes of retired part %s not deleted: %s', sessionId, error) }
+            let resolvedViewsOk = true
             if (isClearRetiredSwitching(sessionId, owner)) {
-              try { await rt.deleteResolvedViews?.([sessionId]) } catch (error) { rt.warn('ds-bot: resolved views of retired cleared part %s not deleted: %s', sessionId, error) }
+              try {
+                if ((await rt.deleteResolvedViews?.([sessionId])) === false) {
+                  resolvedViewsOk = false
+                  rt.warn('ds-bot: resolved views of retired cleared part %s not deleted', sessionId)
+                }
+              } catch (error) {
+                resolvedViewsOk = false
+                rt.warn('ds-bot: resolved views of retired cleared part %s not deleted: %s', sessionId, error)
+              }
             }
             // A clear interrupted after its commit also left the Bot-level artifacts and
             // the notes bound to the old Session behind; replay them idempotently here.
@@ -5375,7 +5384,7 @@ export function install(rt) {
                 // marker may belong to an earlier clear that never finished archiving,
                 // and its marker must not hide the old parts of a newer clear. The sweep
                 // is scoped to retired Sessions and safe to repeat.
-                if (owner.botCleanupDone !== true) {
+                if (owner.botCleanupDone !== true || !resolvedViewsOk) {
                   // Scope the replay to the Sessions this clear retired. Artifacts of the
                   // fresh chat created since the clear (even when the marker was never
                   // saved) are outside it and stay, so a crash or a failed marker save
@@ -5395,6 +5404,8 @@ export function install(rt) {
                   try { if ((await rt.clearBotChatCards?.(clearBot.id, scopedSids)) === false) sweepOk = false } catch (error) { sweepOk = false; rt.warn('ds-bot: aside cards of cleared Bot %s not removed: %s', clearBot.name, error) }
                   try { if ((await rt.clearBotSideChats?.(clearBot.id, scopedSids)) === false) sweepOk = false } catch (error) { sweepOk = false; rt.warn('ds-bot: side chats of cleared Bot %s not removed: %s', clearBot.name, error) }
                   try { if ((await rt.deleteSegmentNotes?.(scopedSids)) === false) { sweepOk = false; rt.warn('ds-bot: segment notes of cleared Bot %s not deleted', clearBot.name) } } catch (error) { sweepOk = false; rt.warn('ds-bot: segment notes of cleared Bot %s not deleted: %s', clearBot.name, error) }
+                  try { if ((await rt.deleteRestNote?.(scopedSids)) === false) { sweepOk = false; rt.warn('ds-bot: rest notes of cleared Bot %s not deleted', clearBot.name) } } catch (error) { sweepOk = false; rt.warn('ds-bot: rest notes of cleared Bot %s not deleted: %s', clearBot.name, error) }
+                  try { if ((await rt.deleteResolvedViews?.(scopedSids)) === false) { sweepOk = false; rt.warn('ds-bot: resolved views of cleared Bot %s not deleted', clearBot.name) } } catch (error) { sweepOk = false; rt.warn('ds-bot: resolved views of cleared Bot %s not deleted: %s', clearBot.name, error) }
                   if (!sweepOk) {
                     // Leave the record pending so the next pass retries the scoped sweep.
                     const { stalled } = recordSwitchingFailure(sessionId, owner, new Error('Bot-level cleanup incomplete'), { surfaceOnStall: false })
@@ -12533,12 +12544,25 @@ export function install(rt) {
         // archives stay registered in `archivePaths`: a second clear must not orphan the
         // first archive's protection. The guard is persisted before the move, so a crash
         // between the rename and the final save keeps the root closed until the retry.
-        const hadMemory = (await rt.botMemoryEntryCount?.(bot.id).catch(() => 0)) > 0
-          || existsSync(join(rt.home, 'memory', 'bots', memoryId(bot.id)))
-        const verifyMemoryEmpty = async () => typeof rt.botMemoryEmpty === 'function'
-          ? rt.botMemoryEmpty(bot.id).catch(() => false)
-          : !existsSync(join(rt.home, 'memory', 'bots', memoryId(bot.id)))
-            && (await rt.botMemoryEntryCount?.(bot.id).catch(() => 0)) === 0
+        let hadMemory = false
+        try {
+          hadMemory = ((await rt.botMemoryEntryCount?.(bot.id)) ?? 0) > 0
+        } catch (error) {
+          // A transient read/stat error is not an absent memory: treat it as present
+          // so the clear reports failure instead of claiming the memory was cleared.
+          hadMemory = true
+          rt.warn('ds-bot: memory of %s could not be read while clearing: %s', bot.name, error)
+        }
+        if (!hadMemory) hadMemory = existsSync(join(rt.home, 'memory', 'bots', memoryId(bot.id)))
+        const verifyMemoryEmpty = async () => {
+          if (typeof rt.botMemoryEmpty === 'function') return rt.botMemoryEmpty(bot.id).catch(() => false)
+          if (existsSync(join(rt.home, 'memory', 'bots', memoryId(bot.id)))) return false
+          try {
+            return ((await rt.botMemoryEntryCount?.(bot.id)) ?? 0) === 0
+          } catch {
+            return false
+          }
+        }
         let cleared = false
         let registrationSaved = true
         let guardFailed = false
@@ -12682,7 +12706,24 @@ export function install(rt) {
         botSweepOk = false
         cleanupFailed('segment notes', error)
       }
-      try { await rt.deleteResolvedViews?.(oldSids) } catch (error) { cleanupFailed('resolved views', error) }
+      try {
+        if ((await rt.deleteRestNote?.(oldSids)) === false) {
+          botSweepOk = false
+          cleanupFailed('rest notes', new Error('rest note files were not deleted'))
+        }
+      } catch (error) {
+        botSweepOk = false
+        cleanupFailed('rest notes', error)
+      }
+      try {
+        if ((await rt.deleteResolvedViews?.(oldSids)) === false) {
+          botSweepOk = false
+          cleanupFailed('resolved views', new Error('resolved views were not deleted'))
+        }
+      } catch (error) {
+        botSweepOk = false
+        cleanupFailed('resolved views', error)
+      }
       try {
         if ((await rt.clearBotChatCards?.(bot.id, oldSids)) === false) botSweepOk = false
       } catch (error) {
